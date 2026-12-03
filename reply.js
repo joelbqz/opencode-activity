@@ -1,18 +1,42 @@
-// A question form's answer, as Rune's question dock builds it (`session-view` `dock::question`
-// `Dock::answer`): a typed answer wins over a picked one for text, a multi-select sends its picks
-// and any typed one, a yes/no sends a boolean and a number field its typed number. A required
-// field without an answer (or the only field) means there is nothing to send yet.
-//
-// Draft: { picks (picked option values by field key), typed (typed text by field key) }
+// A question form's answer, as Rune's question dock builds it: a typed answer wins over a picked
+// one for text, a multi-select sends its picks and any typed one, a yes/no sends a boolean and a
+// number field its typed number. A required field without an answer (or the only field) means
+// there is nothing to send yet.
 
-const reply = {};
+// A dictionary keyed by field keys the server supplies. `constructor`, `toString` and `__proto__`
+// are legal field names: a plain object would answer those from its prototype or swallow
+// `__proto__` as its prototype, so every such map is prototype-less, as Lua's table was.
+function dict() {
+    return Object.create(null);
+}
 
-reply.emptyDraft = function () {
-    return { picks: {}, typed: {} };
-};
+function emptyDraft() {
+    return { picks: dict(), typed: dict() };
+}
+
+// A request body: a plain object (what the host's JSON encoder takes) holding each key as its own
+// property, so a field named `__proto__` reaches the server instead of setting a prototype.
+function body(entries) {
+    const out = {};
+    for (const key of Object.keys(entries)) {
+        Object.defineProperty(out, key, { value: entries[key], enumerable: true, writable: true, configurable: true });
+    }
+    return out;
+}
+
+// The answer to one field, as `arm()` returns it: for a pick that sends a form at once.
+function ownAnswer(key, value) {
+    const entries = dict();
+    entries[key] = value;
+    return body(entries);
+}
+
+function trim(text) {
+    return text.replace(/^\s+/, "").replace(/\s+$/, "");
+}
 
 // Whether a field takes typed text: free text, a text field that allows its own answer, a number.
-reply.typable = function (f) {
+function typable(f) {
     if (f.kind === "number") {
         return true;
     } else if (f.kind === "text") {
@@ -21,10 +45,10 @@ reply.typable = function (f) {
         return f.custom;
     }
     return false;
-};
+}
 
 // The options a field offers to pick from: a yes/no's two, else its own.
-reply.options = function (f, I18n) {
+function options(f, I18n) {
     if (f.kind === "boolean") {
         return [
             { value: "true", label: I18n.T("answer.yes") },
@@ -32,63 +56,80 @@ reply.options = function (f, I18n) {
         ];
     }
     return f.options;
-};
+}
 
 // Whether a pick sends the form at once: a single field you answer with one pick.
-reply.instant = function (b) {
+function instant(b) {
     const f = b.fields[0];
-    return b.fields.length === 1 && f !== undefined && (f.kind === "boolean" || (f.kind === "text" && f.options.length > 0));
-};
+    return b.fields.length === 1 && f != null && (f.kind === "boolean" || (f.kind === "text" && f.options.length > 0));
+}
 
-reply.picked = function (draft, key, value) {
-    return (draft.picks[key] || []).includes(value);
-};
+function picked(draft, key, value) {
+    for (const v of draft.picks[key] || []) {
+        if (v === value) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // Picks `value` for field `f`: a multi-select toggles it, anything else replaces its pick.
-reply.pick = function (draft, f, value) {
+function pick(draft, f, value) {
     if (f.kind !== "multi") {
         draft.picks[f.key] = [value];
         return;
     }
     const list = draft.picks[f.key] || [];
-    const at = list.indexOf(value);
-    if (at !== -1) {
-        list.splice(at, 1);
-    } else {
-        list.push(value);
+    for (let i = 0; i < list.length; i++) {
+        if (list[i] === value) {
+            list.splice(i, 1);
+            draft.picks[f.key] = list;
+            return;
+        }
     }
+    list.push(value);
     draft.picks[f.key] = list;
-};
+}
 
 // The answer to send, or null while a required field (or the only one) is empty.
-reply.answer = function (fields, draft) {
-    const answer = {};
+function answer(fields, draft) {
+    // Keyed by the server's field names, then copied to own properties for the host's JSON.
+    const out = dict();
     for (const f of fields) {
         const typedRaw = draft.typed[f.key];
-        const typed = typedRaw ? typedRaw.trim() : "";
+        const typed = typedRaw ? trim(typedRaw) : "";
         const picks = draft.picks[f.key] || [];
-        let value;
+        let value = null;
         if (f.kind === "multi") {
             const all = picks.slice();
             if (typed !== "") {
                 all.push(typed);
             }
-            value = all.length > 0 ? all : undefined;
+            value = all.length > 0 ? all : null;
         } else if (f.kind === "boolean") {
-            value = picks.length > 0 ? picks[0] === "true" : undefined;
+            value = picks[0] ? picks[0] === "true" : null;
         } else if (f.kind === "number") {
             const n = typed !== "" ? Number(typed) : NaN;
-            value = Number.isFinite(n) ? n : undefined;
+            value = typed !== "" && Number.isFinite(n) ? n : null;
         } else {
-            value = typed !== "" ? typed : picks[0];
+            value = typed !== "" ? typed : picks[0] != null ? picks[0] : null;
         }
-        if (value !== undefined) {
-            answer[f.key] = value;
+        if (value !== null) {
+            out[f.key] = value;
         } else if (f.required || fields.length === 1) {
             return null;
         }
     }
-    return answer;
-};
+    return body(out);
+}
 
-module.exports = reply;
+module.exports = {
+    emptyDraft: emptyDraft,
+    typable: typable,
+    options: options,
+    instant: instant,
+    picked: picked,
+    pick: pick,
+    answer: answer,
+    ownAnswer: ownAnswer,
+};

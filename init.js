@@ -1,48 +1,44 @@
-// Opencode Activity: the Inbox layout's session list, in the Top tabs layout. A button at the
-// titlebar's end (or ⌘L) opens a popover with the sessions that are blocked on you (a permission
-// or a question), the ones working, and the recent ones, a dot marking those that finished while
-// you weren't looking; a click opens the session in its tab, and resting on a blocked one shows a
-// card that answers it.
+// Inbox pill: the Inbox layout's session list as a popover. Rune places its button for the
+// current layout. The button or Cmd+L opens sessions that are blocked on you (a permission or a
+// question), the ones working, and the recent ones, a dot marking those that finished while you
+// weren't looking; a click opens the session in its tab, and resting on a card shows its context.
 //
-// Plugins can only add titlebar items at the titlebar's trailing end, so the button sits there
-// rather than beside Home, Search and Automations, which the app draws itself. The host draws a
-// titlebar item as a tinted pill with a label, so the plugin draws its own button instead, in
-// the window overlay, styled as the titlebar's nav buttons (`nav_button`: 36 x 28, a 16 pt icon
-// in icon-weak, the hover and pressed washes). The titlebar item stays, with no label, under the
-// button: it keeps the tab strip from running under it.
-//
-// Keyboard: the popover opens on Filter; ↓ and ↑ go to the first and last row, the list is one Tab
-// stop that ↑ ↓ Home End move through and Return opens, ← on a blocked row goes into its reply
-// card (its answers take ↑ ↓ and Space or Return, Tab reaches the typed answer and Send), and
-// Escape or → goes back to the row.
+// Keyboard: the popover opens on Filter; ArrowDown and ArrowUp go to the first and last row, the
+// list is one Tab stop that arrows, Home and End move through and Return opens, ArrowLeft on a
+// blocked row goes into its reply card (its answers take arrows and Space or Return, Tab reaches
+// the typed answer and Send), and Escape or ArrowRight goes back to the row.
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
-const model = require("./model");
-const view = require("./view");
-const hover = require("./hover");
-const reply = require("./reply");
+const model = require("@self/model");
+const view = require("@self/view");
+const hover = require("@self/hover");
+const reply = require("@self/reply");
 
 const ITEM = "inbox";
 const POPOVER = "inbox";
-// The button's key, which the popover hangs from.
-const TRIGGER = "inbox-pill-trigger";
-// Where the titlebar's nav buttons sit: 8 down, 28 tall.
-const TOP = 8;
-// From the window's end to the button, so it centers on the titlebar item's 20 pt circle: 24 in,
-// or 8 in a narrow window (`titlebar.rs`).
-const END = 16;
-const END_NARROW = 0;
+// The invisible box a shortcut opens from when no visible button can be its anchor.
+const SHORTCUT_ANCHOR = "inbox-pill-shortcut-anchor";
+// The button's key in the session header and in the sidebar header. Pressed, it is the popover's
+// anchor, so a click opens beside the button that asked.
+const HEADER_TRIGGER = "inbox-pill-header-trigger";
+const SIDEBAR_TRIGGER = "inbox-pill-sidebar-trigger";
+// The session header's order: after the app's own header controls (Context usage 10, Session
+// details 20), so the button sits just before Review at the header's end.
+const HEADER_ORDER = 90;
 // The app's own server's live sessions (not archived) read for which still exist, their read
 // marks and run starts.
 const READ_LIMIT = 500;
 // The most folders asked for pending questions and permissions per read.
 const MAX_DIRS = 40;
-// Fields for typed answers on the reply card: one per question that takes one, reused across
-// cards.
+// Fields for typed answers on the reply card: one per question that takes one, reused across cards.
 const ANSWER_FIELDS = 6;
 // How long a burst of server events settles before the plugin reads again.
 const SETTLE = 0.4;
+// The length of a day, for how far back Recent lists sessions.
+const DAY_MS = 86400000;
+// The Recent spans the setting offers, as the select's option values (0 is no limit).
+const DAYS = ["7", "14", "30", "60", "90", "0"];
 // The server events that change what a card shows.
 const EVENTS = [
     "session.created",
@@ -64,15 +60,14 @@ function str(v) {
     return typeof v === "string" && v !== "" ? v : undefined;
 }
 
-function isObject(v) {
-    return v !== null && typeof v === "object" && !Array.isArray(v);
+// A map keyed by ids the server supplies (`constructor`, `__proto__` and `toString` are legal
+// session, form and request ids): prototype-less, as the Lua table it replaces was, so a lookup
+// never answers from Object.prototype.
+function dict() {
+    return Object.create(null);
 }
 
-function clamp(n, lo, hi) {
-    return Math.min(Math.max(n, lo), hi);
-}
-
-module.exports = plugin.defineWindow((ctx) => {
+module.exports = plugin.defineWindow(function (ctx) {
     const Sessions = ctx.GetService("Sessions");
     const Servers = ctx.GetService("Servers");
     const Server = ctx.GetService("Server");
@@ -83,9 +78,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const Theme = ctx.GetService("Theme");
     const Store = ctx.GetService("Store");
     const Layout = ctx.GetService("Layout");
-    const Commands = ctx.GetService("Commands");
     const Dialog = ctx.GetService("Dialog");
     const Toast = ctx.GetService("Toast");
+    const Commands = ctx.GetService("Commands");
 
     const changed = ctx.CreateSignal();
     const filter = ctx.CreateEditor();
@@ -93,14 +88,16 @@ module.exports = plugin.defineWindow((ctx) => {
     for (let i = 0; i < ANSWER_FIELDS; i++) {
         answers.push(ctx.CreateEditor());
     }
-    // One field holds the keyboard at a time. A plugin field keeps claiming focus while its
-    // editor says it's focused, so a field taking focus clears the others' (else Filter takes it
-    // back).
-    const editors = [filter, ...answers];
+    // One field holds the keyboard at a time. A plugin field keeps claiming focus while its editor
+    // says it's focused, so a field taking focus clears the others' (else Filter takes it back).
+    const editors = [filter].concat(answers);
     // The field that last took the keyboard, which a press on the reply card off its controls
     // gives it back to.
     let lastFocused = filter;
     function focusOnly(target) {
+        if (!target) {
+            return;
+        }
         for (const field of editors) {
             if (field !== target && field.Focused()) {
                 field.Blur();
@@ -111,7 +108,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
     for (const field of editors) {
-        field.FocusChanged.Connect((on) => {
+        field.FocusChanged.Connect(function (on) {
             if (on) {
                 lastFocused = field;
                 focusOnly(field);
@@ -126,13 +123,14 @@ module.exports = plugin.defineWindow((ctx) => {
     const extra = model.emptyExtra();
     // Requests answered from here, by id, with when: a read that began before the answer landed
     // still lists them, and mustn't put them back.
-    const replied = {};
+    const replied = dict();
     let digest = "";
-    // Which blocked session's reply card shows beside the list (`hover.js`), and where.
+    // Which blocked session's reply card shows beside the list (hover.js), and where.
     let hoverState = hover.initial;
     // The pointer is over the list (its rows, titles and gaps), from the list's own hover.
     let pointerInList = false;
     let frozenTop = null;
+
     function hoverStep(event) {
         const before = hover.shown(hoverState);
         const [next, effects] = hover.step(hoverState, event);
@@ -151,15 +149,15 @@ module.exports = plugin.defineWindow((ctx) => {
                 changed.Fire();
             } else {
                 const token = effect.token;
-                task.delay(effect.seconds, () => {
-                    hoverStep({ type: "timer", token });
+                task.delay(effect.seconds, function () {
+                    hoverStep({ type: "timer", token: token });
                 });
             }
         }
     }
 
     function routed() {
-        const ids = {};
+        const ids = dict();
         const current = Sessions.Routed();
         if (current) {
             ids[current.id] = true;
@@ -190,7 +188,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return;
         }
         queued = true;
-        task.delay(0.25, () => {
+        task.delay(0.25, function () {
             queued = false;
             recompute();
         });
@@ -199,56 +197,58 @@ module.exports = plugin.defineWindow((ctx) => {
     Sessions.RoutedChanged.Connect(soon);
     Servers.Changed.Connect(soon);
 
-    // ---------------------------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------------------
     // What the app's own server adds: each session's read mark and run start, and what each
     // blocked session waits for.
 
     async function get(path) {
         const res = await Server.RequestAsync("GET", "local:" + path);
-        return res.ok ? res.json : undefined;
+        return res.ok ? res.json : null;
     }
 
     function location(directory) {
-        return `?location%5Bdirectory%5D=${Server.EncodeUri(directory)}`;
+        return "?location%5Bdirectory%5D=" + Server.EncodeUri(directory);
     }
 
-    // `permission.asked`'s request, as Rune's dock reads it (`opencode-kit` `parse_permission`):
-    // its message, else the action and what it acts on, and the tool's arguments as `key: value`
-    // lines.
+    // `permission.asked`'s request, as Rune's dock reads it: its message, else the action and what
+    // it acts on, and the tool's arguments as `key: value` lines.
     function permissionOf(item) {
-        if (!str(item.id)) {
-            return undefined;
+        if (str(item.id) == null) {
+            return null;
         }
         const resources = Array.isArray(item.resources) ? item.resources.join(", ") : "";
         const action = str(item.action) || "";
-        const text = str(item.message) || (resources !== "" ? `${action}: ${resources}` : action);
+        const text = str(item.message) || (resources !== "" ? action + ": " + resources : action);
         const input = [];
-        const args = isObject(item.metadata) ? item.metadata.input : undefined;
-        if (isObject(args)) {
-            for (const [k, v] of Object.entries(args)) {
-                input.push(`${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`);
+        const args = item.metadata && typeof item.metadata === "object" ? item.metadata.input : null;
+        if (args && typeof args === "object") {
+            for (const k of Object.keys(args)) {
+                const v = args[k];
+                input.push(k + ": " + (typeof v === "string" ? v : String(v)));
             }
             input.sort();
         }
-        return { kind: "permission", id: item.id, sessionId: item.sessionID, text, input };
+        return { kind: "permission", id: item.id, sessionId: item.sessionID, text: text, input: input };
     }
 
-    // A pending form, as Rune's dock reads it (`parse_form`): its shown fields, each a short
-    // header (`title`) over the question (`description`), with its options.
+    // A pending form, as Rune's dock reads it: its shown fields, each a short header (`title`) over
+    // the question (`description`), with its options.
     function questionOf(item) {
-        if (!str(item.id) || (isObject(item.state) && item.state.status != null && item.state.status !== "pending")) {
-            return undefined;
+        if (str(item.id) == null || (item.state && typeof item.state === "object" && item.state.status != null && item.state.status !== "pending")) {
+            return null;
         }
         const fields = [];
-        for (const f of Array.isArray(item.fields) ? item.fields : []) {
-            if (!isObject(f) || f.hidden === true || f.type === "external" || !str(f.key)) {
+        const source = Array.isArray(item.fields) ? item.fields : [];
+        for (const f of source) {
+            if (f == null || typeof f !== "object" || f.hidden === true || f.type === "external" || str(f.key) == null) {
                 continue;
             }
             const options = [];
-            for (const o of Array.isArray(f.options) ? f.options : []) {
-                if (isObject(o) && (str(o.value) || str(o.label))) {
+            const rawOptions = Array.isArray(f.options) ? f.options : [];
+            for (const o of rawOptions) {
+                if (o != null && typeof o === "object" && (str(o.value) || str(o.label))) {
                     const value = str(o.value) || str(o.label);
-                    options.push({ value, label: str(o.label) || value, description: str(o.description) });
+                    options.push({ value: value, label: str(o.label) || value, description: str(o.description) });
                 } else if (typeof o === "string") {
                     options.push({ value: o, label: o });
                 }
@@ -265,32 +265,32 @@ module.exports = plugin.defineWindow((ctx) => {
                 key: f.key,
                 title: str(f.title) || "",
                 description: str(f.description) || "",
-                kind,
-                options,
+                kind: kind,
+                options: options,
                 custom: f.custom === true,
                 required: f.required === true,
             });
         }
         const first = fields[0];
         const text = (first && (first.description !== "" ? first.description : first.title)) || str(item.title) || "";
-        return { kind: "question", id: item.id, sessionId: item.sessionID, title: str(item.title) || "", text, fields };
+        return { kind: "question", id: item.id, sessionId: item.sessionID, title: str(item.title) || "", text: text, fields: fields };
     }
 
     async function readOnce() {
         const at = System.Now();
-        const json = await get(`/api/session?limit=${READ_LIMIT}&order=desc&archived=false`);
-        if (!isObject(json) || !Array.isArray(json.data)) {
+        const json = await get("/api/session?limit=" + READ_LIMIT + "&order=desc&archived=false");
+        if (json == null || typeof json !== "object" || !Array.isArray(json.data)) {
             return;
         }
-        const reads = {};
-        const parents = {};
-        const ids = {};
+        const reads = dict();
+        const parents = dict();
+        const ids = dict();
         let cutoff = Infinity;
         for (const s of json.data) {
-            if (isObject(s) && typeof s.id === "string") {
-                const t = isObject(s.time) ? s.time : {};
+            if (s != null && typeof s === "object" && typeof s.id === "string") {
+                const t = s.time && typeof s.time === "object" ? s.time : {};
                 ids[s.id] = true;
-                cutoff = Math.min(cutoff, num(t.updated) ?? cutoff);
+                cutoff = Math.min(cutoff, num(t.updated) != null ? num(t.updated) : cutoff);
                 reads[s.id] = { idle: num(t.idle), viewed: num(t.viewed), busy: num(t.busy) };
                 if (typeof s.parentID === "string") {
                     parents[s.id] = s.parentID;
@@ -298,7 +298,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         }
         extra.reads = reads;
-        extra.live = { ids, at, complete: json.data.length < READ_LIMIT, cutoff: cutoff === Infinity ? 0 : cutoff };
+        extra.live = { ids: ids, at: at, complete: json.data.length < READ_LIMIT, cutoff: cutoff === Infinity ? 0 : cutoff };
         recompute();
 
         // Up a session's parents to its family's root.
@@ -306,11 +306,11 @@ module.exports = plugin.defineWindow((ctx) => {
             let cur = id;
             for (let i = 0; i < 32; i++) {
                 let parent = parents[cur];
-                if (parent === undefined) {
+                if (parent == null) {
                     const s = Sessions.Get(cur);
                     parent = s ? s.parentId : undefined;
                 }
-                if (!parent) {
+                if (parent == null) {
                     return cur;
                 }
                 cur = parent;
@@ -321,9 +321,9 @@ module.exports = plugin.defineWindow((ctx) => {
         // The folders to ask for pending questions and permissions: every folder a recent root
         // session of the app's own server works in, newest first, and any the app already knows
         // has a session waiting.
-        const blocked = {};
+        const blocked = dict();
         const dirs = [];
-        const seen = {};
+        const seen = dict();
         function want(dir) {
             if (typeof dir === "string" && dir !== "" && !seen[dir] && dirs.length < MAX_DIRS) {
                 seen[dir] = true;
@@ -336,41 +336,45 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         }
         for (const s of json.data) {
-            if (isObject(s) && s.parentID == null && isObject(s.location)) {
+            if (s != null && typeof s === "object" && s.parentID == null && s.location && typeof s.location === "object") {
                 want(s.location.directory);
             }
         }
         // Every folder at once: one at a time, a read takes seconds and Blocked lags behind.
-        await Promise.all(
-            dirs.map(async (dir) => {
-                try {
-                    const perms = await get("/api/permission/request" + location(dir));
-                    if (isObject(perms) && Array.isArray(perms.data)) {
-                        for (const item of perms.data) {
-                            if (isObject(item) && typeof item.sessionID === "string") {
-                                const root = rootOf(item.sessionID);
-                                if (!replied[item.id]) {
-                                    blocked[root] = blocked[root] || permissionOf(item);
+        await Promise.all(dirs.map(async function (dir) {
+            try {
+                const perms = await get("/api/permission/request" + location(dir));
+                if (perms != null && typeof perms === "object" && Array.isArray(perms.data)) {
+                    for (const item of perms.data) {
+                        if (item != null && typeof item === "object" && typeof item.sessionID === "string") {
+                            const root = rootOf(item.sessionID);
+                            if (!replied[item.id] && !blocked[root]) {
+                                const entry = permissionOf(item);
+                                if (entry) {
+                                    blocked[root] = entry;
                                 }
                             }
                         }
                     }
-                    const forms = await get("/api/form" + location(dir));
-                    if (isObject(forms) && Array.isArray(forms.data)) {
-                        for (const item of forms.data) {
-                            if (isObject(item) && typeof item.sessionID === "string") {
-                                const root = rootOf(item.sessionID);
-                                if (!replied[item.id]) {
-                                    blocked[root] = blocked[root] || questionOf(item);
-                                }
-                            }
-                        }
-                    }
-                } catch (err) {
-                    console.warn(`inbox: reading ${dir} failed: ${err}`);
                 }
-            })
-        );
+                const forms = await get("/api/form" + location(dir));
+                if (forms != null && typeof forms === "object" && Array.isArray(forms.data)) {
+                    for (const item of forms.data) {
+                        if (item != null && typeof item === "object" && typeof item.sessionID === "string") {
+                            const root = rootOf(item.sessionID);
+                            if (!replied[item.id] && !blocked[root]) {
+                                const entry = questionOf(item);
+                                if (entry) {
+                                    blocked[root] = entry;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_err) {
+                // A folder that fails to answer leaves its sessions as the app reports them.
+            }
+        }));
         extra.blocked = blocked;
         recompute();
     }
@@ -383,13 +387,13 @@ module.exports = plugin.defineWindow((ctx) => {
             return;
         }
         reading = "running";
-        task.spawn(async () => {
-            for (;;) {
+        task.spawn(async function () {
+            while (true) {
                 reading = "running";
                 try {
                     await readOnce();
-                } catch (err) {
-                    console.warn(`inbox: read failed: ${err}`);
+                } catch (_err) {
+                    // The next burst or the next open reads again.
                 }
                 if (reading !== "again") {
                     break;
@@ -400,27 +404,27 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
-    // A burst of the server's events reads once, `SETTLE` after the first.
+    // A burst of the server's events reads once, SETTLE after the first.
     let settling = false;
     function readSoon() {
         if (settling) {
             return;
         }
         settling = true;
-        task.delay(SETTLE, () => {
+        task.delay(SETTLE, function () {
             settling = false;
             read();
         });
     }
     for (const prefix of EVENTS) {
-        Server.OnEvent(prefix).Connect((event) => {
+        Server.OnEvent(prefix).Connect(function (event) {
             if (event.serverId === "local") {
                 readSoon();
             }
         });
     }
 
-    // ---------------------------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------------------
     // The popover.
 
     // While the popover shows, its ages tick.
@@ -430,17 +434,23 @@ module.exports = plugin.defineWindow((ctx) => {
             return;
         }
         ticking = true;
-        task.spawn(async () => {
+        task.spawn(async function () {
             let since = 0;
-            for (;;) {
+            while (true) {
                 await task.wait(1);
                 if (!Popover.IsOpen(POPOVER)) {
                     break;
                 }
                 since += 1;
                 // Every second while a run under a minute old shows its seconds, else every 20.
-                const t = System.Now();
-                const fresh = sections.working.some((e) => t - e.since < 60000);
+                let fresh = false;
+                const nowAt = System.Now();
+                for (const e of sections.working) {
+                    if (nowAt - e.since < 60000) {
+                        fresh = true;
+                        break;
+                    }
+                }
                 if (fresh || since >= 20) {
                     since = 0;
                     changed.Fire();
@@ -450,7 +460,12 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
-    function toggle() {
+    // A click passes its button's key for focus restoration. The shortcut still works when no
+    // button is visible, using the always-drawn anchor for the chosen side of the window.
+    function toggle(anchorKey) {
+        if (Dialog.AnyOpen()) {
+            return;
+        }
         const opening = !Popover.IsOpen(POPOVER);
         hoverStep({ type: "reset" });
         if (opening) {
@@ -458,17 +473,24 @@ module.exports = plugin.defineWindow((ctx) => {
             recompute(true);
             read();
         }
+        let anchor = anchorKey;
+        if (anchor == null && shows("rune")) {
+            // Rune relocates its own item when the tab layout changes.
+            anchor = "plugin-titlebar-" + ctx.id + "." + ITEM;
+        }
+        // Share the sidebar-side anchor so clicking and using the shortcut land in the same spot,
+        // even on screens where Rune doesn't mount the sidebar button.
         Popover.Toggle({
             id: POPOVER,
-            anchorKey: TRIGGER,
-            triggerKey: TRIGGER,
+            anchorKey: anchor == null || anchor === SIDEBAR_TRIGGER ? SHORTCUT_ANCHOR : anchor,
+            triggerKey: anchor ?? undefined,
             side: "bottom",
             align: "end",
             gap: 6,
         });
         if (opening) {
             tick();
-            task.defer(() => {
+            task.defer(function () {
                 filter.Focus();
             });
         }
@@ -481,42 +503,83 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function query() {
-        return filter.Text().toLowerCase().replace(/^\s+/, "");
+        const text = filter.Text().toLowerCase();
+        return text.replace(/^\s+/, "");
+    }
+
+    // The sections as the Recent span leaves them: only sessions whose age (the `since` the row
+    // shows) is within the chosen days, inclusive. Catch up and Working are always whole, and no
+    // session is deleted; a span of 0 lists every recent session.
+    function shown() {
+        const days = recentDays.Get();
+        if (!(days > 0)) {
+            return sections;
+        }
+        const cutoff = System.Now() - days * DAY_MS;
+        const recent = [];
+        for (const e of sections.recent) {
+            if (e.since >= cutoff) {
+                recent.push(e);
+            }
+        }
+        return { needs: sections.needs, working: sections.working, recent: recent, unread: sections.unread };
     }
 
     // The rows the filter leaves, in order.
     function visible() {
         const q = query();
-        return [...sections.needs, ...sections.working, ...sections.recent].filter((e) => model.matches(e, q));
+        const sec = shown();
+        const out = [];
+        for (const group of [sec.needs, sec.working, sec.recent]) {
+            for (const e of group) {
+                if (model.matches(e, q)) {
+                    out.push(e);
+                }
+            }
+        }
+        return out;
     }
 
-    filter.Changed.Connect(() => {
+    // The first card the filter leaves, for Enter.
+    function first() {
+        const q = query();
+        const sec = shown();
+        for (const group of [sec.needs, sec.working, sec.recent]) {
+            for (const e of group) {
+                if (model.matches(e, q)) {
+                    return e;
+                }
+            }
+        }
+        return null;
+    }
+
+    filter.Changed.Connect(function () {
         hoverStep({ type: "reset" });
         changed.Fire();
     });
-    // ↓ from Filter to the first row, ↑ to the last (Filter sits under the list); from there the
-    // list's focus group moves between rows.
+    // ArrowDown from Filter to the first row, ArrowUp to the last (Filter sits under the list); from
+    // there the list's focus group moves between rows.
     function focusRow(e) {
-        Layout.Focus(`row-${view.key(e)}`);
+        Layout.Focus("row-" + view.key(e));
     }
-    filter.KeyPressed.Connect((name) => {
+    filter.KeyPressed.Connect(function (name) {
         const rows = visible();
-        const e = name === "ArrowDown" ? rows[0] : name === "ArrowUp" ? rows[rows.length - 1] : undefined;
+        const e = name === "ArrowDown" ? rows[0] : name === "ArrowUp" ? rows[rows.length - 1] : null;
         if (e) {
             focusRow(e);
         }
     });
-    // Enter opens the first card the filter leaves.
-    filter.Submitted.Connect(() => {
-        const e = visible()[0];
+    filter.Submitted.Connect(function () {
+        const e = first();
         if (e) {
             open(e);
         }
     });
 
-    function serverName(key) {
+    function serverName(k) {
         for (const s of Servers.List()) {
-            if (s.key === key && !s.isLocal) {
+            if (s.key === k && !s.isLocal) {
                 return s.name;
             }
         }
@@ -524,24 +587,23 @@ module.exports = plugin.defineWindow((ctx) => {
         return I18n.T("server.this");
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Replying from the reply card, as Rune's own dock replies (`opencode-kit` `reply_form`,
-    // `reply_permission`, `cancel_form`).
+    // -----------------------------------------------------------------------------------------
+    // Replying from the reply card, as Rune's own dock replies.
 
-    // Picks so far, and the question showing (from 1), by form id.
-    const drafts = {};
-    const tabs = {};
+    // Picks so far, and the question showing, by form id.
+    const drafts = dict();
+    const tabs = dict();
 
     function tabOf(b) {
-        return clamp(tabs[b.id] || 1, 1, Math.max(1, b.fields.length));
+        return Math.min(Math.max(tabs[b.id] || 1, 1), Math.max(1, b.fields.length));
     }
 
     function setTab(b, tab) {
-        tabs[b.id] = clamp(tab, 1, Math.max(1, b.fields.length));
+        tabs[b.id] = Math.min(Math.max(tab, 1), Math.max(1, b.fields.length));
         changed.Fire();
     }
 
-    // The answer field of question `f`, from 1: one per question that takes typing, in order.
+    // The answer field of question `f`: one per question that takes typing, in order.
     function typedIndex(b, f) {
         let i = 0;
         for (const g of b.fields) {
@@ -554,23 +616,21 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         return i;
     }
-    // A reply on its way to the server: `choice` is what was pressed (a decision, an option,
-    // submit), so its control shows the spinner.
     let sending = { kind: "idle" };
     let attempts = 0;
 
     // The typed answers of form `b`'s questions, from the fields, in order.
     function draftOf(b) {
         let draft = drafts[b.id];
-        if (!draft) {
+        if (draft == null) {
             draft = reply.emptyDraft();
             drafts[b.id] = draft;
         }
         let i = 0;
         for (const f of b.fields) {
             if (reply.typable(f)) {
-                const field = answers[i];
                 i += 1;
+                const field = answers[i - 1];
                 draft.typed[f.key] = field ? field.Text() : undefined;
             }
         }
@@ -583,10 +643,16 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         attempts += 1;
         const attempt = attempts;
-        sending = { kind: "sending", id, choice, attempt };
+        sending = { kind: "sending", id: id, choice: choice, attempt: attempt };
         changed.Fire();
-        task.spawn(async () => {
-            const res = await Server.RequestAsync(method, "local:" + path, body);
+        task.spawn(async function () {
+            let res;
+            try {
+                res = await Server.RequestAsync(method, "local:" + path, body);
+            } catch (_err) {
+                // No raw exception text in the toast: the plugin's own message and the status.
+                res = { ok: false, status: 0 };
+            }
             if (sending.kind !== "sending" || sending.attempt !== attempt) {
                 return;
             }
@@ -597,10 +663,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 hoverStep({ type: "reset" });
                 // It's answered: out of Blocked now, not after the next read.
                 replied[id] = System.Now();
-                task.delay(30, () => {
+                task.delay(30, function () {
                     delete replied[id];
                 });
-                for (const [root, blocked] of Object.entries(extra.blocked)) {
+                for (const root of Object.keys(extra.blocked)) {
+                    const blocked = extra.blocked[root];
                     if (blocked && blocked.id === id) {
                         delete extra.blocked[root];
                     }
@@ -608,37 +675,47 @@ module.exports = plugin.defineWindow((ctx) => {
                 recompute(true);
                 read();
             } else {
-                Toast.Show({ title: I18n.T("reply.failed"), description: res.error || `HTTP ${res.status}`, variant: "error" });
+                // The host's mapped failure text only; an exception's own message never reaches
+                // the toast.
+                Toast.Show({ title: I18n.T("reply.failed"), description: res.error || "HTTP " + res.status, variant: "error" });
             }
             changed.Fire();
         });
     }
 
     function formPath(b) {
-        return `/api/session/${Server.EncodeUri(b.sessionId)}/form/${Server.EncodeUri(b.id)}`;
+        return "/api/session/" + Server.EncodeUri(b.sessionId) + "/form/" + Server.EncodeUri(b.id);
     }
 
     function submit(b) {
         const answer = reply.answer(b.fields, draftOf(b));
         if (answer) {
-            send(b.id, "submit", "POST", formPath(b) + "/reply", { answer });
+            send(b.id, "submit", "POST", formPath(b) + "/reply", { answer: answer });
         }
     }
+
+    // Defined with the keyboard's card handling below: the question moved on, so its answers take
+    // the keyboard if it was in the card.
+    /** @type {(b: any) => void} */
+    let followCard = function () {};
 
     function pick(b, f, value) {
         if (sending.kind === "sending") {
             return;
         }
         if (reply.instant(b)) {
-            const answer = {};
-            answer[f.key] = f.kind === "boolean" ? value === "true" : value;
-            drafts[b.id] = drafts[b.id] || reply.emptyDraft();
+            if (!drafts[b.id]) {
+                drafts[b.id] = reply.emptyDraft();
+            }
             reply.pick(drafts[b.id], f, value);
-            send(b.id, `${f.key}=${value}`, "POST", formPath(b) + "/reply", { answer });
+            const answer = reply.ownAnswer(f.key, f.kind === "boolean" ? value === "true" : value);
+            send(b.id, f.key + "=" + value, "POST", formPath(b) + "/reply", { answer: answer });
             return;
         }
-        const draft = drafts[b.id] || reply.emptyDraft();
-        drafts[b.id] = draft;
+        if (!drafts[b.id]) {
+            drafts[b.id] = reply.emptyDraft();
+        }
+        const draft = drafts[b.id];
         reply.pick(draft, f, value);
         // One answer to pick: on to the next question, as Rune's dock goes on.
         if (f.kind !== "multi" && tabOf(b) < b.fields.length) {
@@ -663,26 +740,25 @@ module.exports = plugin.defineWindow((ctx) => {
         return (draft.picks[f.key] || []).length > 0 || (typed != null && /\S/.test(typed));
     }
 
-    // The card shows exactly one form, so Enter in any of its fields submits it when it's
-    // answered.
+    // The card shows exactly one form, so Enter in any of its fields submits it when it's answered.
     function shownQuestion() {
-        const key = hover.shown(hoverState);
-        if (key == null) {
-            return undefined;
+        const k = hover.shown(hoverState);
+        if (k == null) {
+            return null;
         }
         for (const e of sections.needs) {
             const b = e.blocked;
-            if (view.key(e) === key && b && b.kind === "question") {
+            if (view.key(e) === k && b && b.kind === "question") {
                 return b;
             }
         }
-        return undefined;
+        return null;
     }
     for (const field of answers) {
-        field.Changed.Connect(() => {
+        field.Changed.Connect(function () {
             changed.Fire();
         });
-        field.Submitted.Connect(() => {
+        field.Submitted.Connect(function () {
             const b = shownQuestion();
             if (b) {
                 advance(b);
@@ -690,16 +766,21 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
-    // The keyboard in the reply card: ← on a blocked row opens its card and moves in, to its
-    // answers (or its answer field, or Allow once); Escape or → goes back to the row. While it's
-    // in, the card follows the questions: the next one's answers take the keyboard.
+    // The keyboard in the reply card: ArrowLeft on a blocked row opens its card and moves in, to its
+    // answers (or its answer field, or Allow once); Escape or ArrowRight goes back to the row. While
+    // it's in, the card follows the questions: the next one's answers take the keyboard.
     let keyboardIn = null;
-    function entryOf(key) {
-        return sections.needs.find((e) => view.key(e) === key);
+    function entryOf(k) {
+        for (const e of sections.needs) {
+            if (view.key(e) === k) {
+                return e;
+            }
+        }
+        return null;
     }
     function focusCard(e) {
         const b = e.blocked;
-        task.delay(0.05, () => {
+        task.delay(0.05, function () {
             if (keyboardIn !== view.key(e)) {
                 return;
             }
@@ -720,11 +801,11 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
     function enterCard(e) {
-        const key = view.key(e);
+        const k = view.key(e);
         hoverStep({ type: "reset" });
-        hoverStep({ type: "entered", key, blocked: true });
+        hoverStep({ type: "entered", key: k, blocked: true });
         hoverStep({ type: "card.entered" });
-        keyboardIn = key;
+        keyboardIn = k;
         changed.Fire();
         focusCard(e);
     }
@@ -732,12 +813,12 @@ module.exports = plugin.defineWindow((ctx) => {
         keyboardIn = null;
         hoverStep({ type: "reset" });
         changed.Fire();
-        task.delay(0.05, () => {
+        task.delay(0.05, function () {
             focusRow(e);
         });
     }
     // The question moved on (a pick, Next, a step): its answers take the keyboard if it was in.
-    function followCard(b) {
+    followCard = function (b) {
         if (keyboardIn == null) {
             return;
         }
@@ -745,12 +826,12 @@ module.exports = plugin.defineWindow((ctx) => {
         if (e && e.blocked && e.blocked.id === b.id) {
             focusCard(e);
         }
-    }
+    };
     for (const field of answers) {
-        field.KeyPressed.Connect((name) => {
+        field.KeyPressed.Connect(function (name) {
             if (name === "Escape") {
-                const key = hover.shown(hoverState);
-                const e = key != null ? entryOf(key) : undefined;
+                const k = hover.shown(hoverState);
+                const e = k ? entryOf(k) : null;
                 if (e) {
                     leaveCard(e);
                 }
@@ -763,97 +844,106 @@ module.exports = plugin.defineWindow((ctx) => {
         if (sending.kind === "sending") {
             return true;
         }
-        return answers.some((field) => field.Focused());
+        for (const field of answers) {
+            if (field.Focused()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     ctx.AddPopover({
         id: POPOVER,
         title: I18n.T("inbox"),
-        render(v, _props) {
+        render: function (v, _props) {
             const current = Sessions.Routed();
             const h = hover.shown(hoverState);
             const q = query();
-            const version = `${changed.Version()}:${current ? current.id : ""}:${q}:${h || ""}:${Theme.Current().id}:${Theme.IsDark()}:${I18n.Locale().id}`;
-            return v.Memo("inbox", version, () =>
-                view.render(v, {
-                    I18n,
-                    sections,
+            const version = changed.Version() + ":" + (current ? current.id : "") + ":" + q + ":" + (h || "") + ":" + Theme.Current().id + ":" + Theme.IsDark() + ":" + I18n.Locale().id;
+            return v.Memo("inbox", version, function () {
+                return view.render(v, {
+                    I18n: I18n,
+                    sections: shown(),
                     now: System.Now(),
                     query: q,
-                    filter,
+                    filter: filter,
                     hovered: h,
-                    serverName,
-                    open,
-                    hover(e, entered) {
+                    serverName: serverName,
+                    open: open,
+                    hover: function (e, entered) {
                         if (entered && keyboardIn != null && keyboardIn !== view.key(e) && !locked()) {
                             keyboardIn = null;
                         }
-                        const key = view.key(e);
+                        const k = view.key(e);
                         if (!entered) {
-                            hoverStep({ type: "left", key, inList: pointerInList });
+                            hoverStep({ type: "left", key: k, inList: pointerInList });
                         } else if (!(hover.held(hoverState) && locked())) {
-                            hoverStep({ type: "entered", key, blocked: e.status === "approval" || e.status === "input" });
+                            hoverStep({ type: "entered", key: k, blocked: e.status === "approval" || e.status === "input" });
                         }
                     },
-                    hoverList(entered) {
+                    hoverList: function (entered) {
                         pointerInList = entered;
                         if (!entered) {
                             hoverStep({ type: "list.left" });
                         }
                     },
-                    hoverCard(entered) {
+                    hoverCard: function (entered) {
                         hoverStep(entered ? { type: "card.entered" } : { type: "card.left" });
                     },
-                    dismiss() {
+                    dismiss: function () {
                         hoverStep({ type: "reset" });
                         Popover.Close();
                     },
-                    answers,
+                    answers: answers,
                     tab: tabOf,
-                    setTab,
-                    advance,
-                    answered,
-                    typedIndex,
-                    cardTop(key, top) {
+                    setTab: setTab,
+                    advance: advance,
+                    answered: answered,
+                    typedIndex: typedIndex,
+                    cardTop: function (k, top) {
                         const frozen = frozenTop;
-                        if (frozen && frozen.key === key) {
+                        if (frozen && frozen.key === k) {
                             return frozen.top;
                         }
-                        frozenTop = { key, top };
+                        frozenTop = { key: k, top: top };
                         return top;
                     },
                     focusAnswer: focusOnly,
-                    keepFocus(field) {
+                    keepFocus: function (field) {
                         focusOnly(field || lastFocused);
                         changed.Fire();
                     },
-                    enterCard,
-                    leaveCard,
+                    enterCard: enterCard,
+                    leaveCard: leaveCard,
                     draft: draftOf,
-                    answer(b) {
+                    answer: function (b) {
                         return reply.answer(b.fields, draftOf(b));
                     },
-                    sending,
-                    pick,
-                    submit,
-                    decide(b, decision) {
-                        send(
-                            b.id,
-                            decision,
-                            "POST",
-                            `/api/session/${Server.EncodeUri(b.sessionId)}/permission/${Server.EncodeUri(b.id)}/reply`,
-                            { decision }
-                        );
+                    sending: sending,
+                    pick: pick,
+                    submit: submit,
+                    decide: function (b, decision) {
+                        send(b.id, decision, "POST", "/api/session/" + Server.EncodeUri(b.sessionId) + "/permission/" + Server.EncodeUri(b.id) + "/reply", { decision: decision });
                     },
-                })
-            );
+                });
+            });
         },
     });
 
-    // Whether the titlebar button shows. Plugins can't read the tab layout, so outside Top tabs
-    // it's hidden from the palette; ⌘L still opens the inbox, beside an unseen anchor where it
-    // was.
+    // Hiding the button leaves the shortcut available.
     const buttonHidden = Store.Value("buttonHidden", false);
+    // Where the button shows: beside Review in the session header (the default), in the sidebar's
+    // header, or Rune's titlebar. One button at a time; the shortcut works with any of them, and
+    // with none when a slot is absent or the button is hidden.
+    const buttonPosition = Store.Value("buttonPosition", "header");
+    // How far back Recent reaches: a number of days, or 0 for no limit. Catch up and Working are
+    // unaffected, and an older session is only hidden, never dropped.
+    const recentDays = Store.Value("recentDays", 30);
+
+    // Whether this placement's button shows now: it is the chosen one and the button isn't hidden.
+    function shows(name) {
+        return buttonPosition.Get() === name && !buttonHidden.Get();
+    }
 
     ctx.AddCommand({
         id: "toggle",
@@ -861,8 +951,9 @@ module.exports = plugin.defineWindow((ctx) => {
         description: I18n.T("command.toggle.description"),
         keywords: "inbox blocked attention working recent unread sessions",
         bind: "mod+l",
-        run() {
+        run: function () {
             toggle();
+            return null;
         },
     });
 
@@ -870,104 +961,204 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "button",
         title: I18n.T("command.button"),
         description: I18n.T("command.button.description"),
-        keywords: "inbox button titlebar show hide layout tabs sidebar",
-        run() {
+        keywords: "inbox button show hide position header sidebar titlebar tabs layout",
+        run: function () {
             const hide = !buttonHidden.Get();
             buttonHidden.Set(hide);
             Toast.Info(I18n.T(hide ? "button.hidden" : "button.shown"), hide ? I18n.T("button.hidden.description") : undefined);
+            return null;
         },
     });
 
-    // ---------------------------------------------------------------------------------------------
-    // The titlebar button.
+    ctx.AddSetting({
+        id: "button-position",
+        title: I18n.T("setting.position.title"),
+        description: I18n.T("setting.position.description"),
+        keywords: "inbox button position placement header sidebar titlebar tabs layout review",
+        render: function (view) {
+            // Rune rekeys the settings root; keep the select's menu anchor on a child.
+            return ui.row({}, [ui.select({
+                key: "inbox-pill-button-position",
+                label: I18n.T("setting.position.title"),
+                value: buttonPosition.Get(),
+                options: [
+                    { value: "header", label: I18n.T("setting.position.header") },
+                    { value: "sidebar", label: I18n.T("setting.position.sidebar") },
+                    { value: "rune", label: I18n.T("setting.position.rune") },
+                ],
+                onChange: view.Handler(function (event) {
+                    const picked = event && event.value;
+                    if (picked === "header" || picked === "sidebar" || picked === "rune") {
+                        buttonPosition.Set(picked);
+                    }
+                }),
+            })]);
+        },
+    });
 
-    // Holds the button's place at the titlebar's end; the button covers it. The overlay draws
-    // above the app's dialogs and their scrim, so while one is open neither shows.
-    const item = ctx.AddTitlebarItem({
-        id: ITEM,
-        show() {
-            if (Dialog.AnyOpen() || buttonHidden.Get()) {
+    ctx.AddSetting({
+        id: "recent-days",
+        title: I18n.T("setting.recent.title"),
+        description: I18n.T("setting.recent.description"),
+        keywords: "inbox recent history days age old sessions limit span",
+        render: function (view) {
+            // Rune rekeys the settings root; keep the select's menu anchor on a child.
+            const days = recentDays.Get();
+            return ui.row({}, [ui.select({
+                key: "inbox-pill-recent-days",
+                label: I18n.T("setting.recent.title"),
+                value: String(days),
+                options: [
+                    { value: "7", label: I18n.T("setting.recent.days", { count: 7 }) },
+                    { value: "14", label: I18n.T("setting.recent.days", { count: 14 }) },
+                    { value: "30", label: I18n.T("setting.recent.days", { count: 30 }) },
+                    { value: "60", label: I18n.T("setting.recent.days", { count: 60 }) },
+                    { value: "90", label: I18n.T("setting.recent.days", { count: 90 }) },
+                    { value: "0", label: I18n.T("setting.recent.all") },
+                ],
+                onChange: view.Handler(function (event) {
+                    // Only one of the six values the control offers changes the span.
+                    const picked = event && event.value;
+                    if (DAYS.indexOf(picked) !== -1) {
+                        recentDays.Set(Number(picked));
+                    }
+                }),
+            })]);
+        },
+    });
+
+    // -----------------------------------------------------------------------------------------
+    // The button, in whichever placement slots its position names.
+
+    // The same button in the session header and the sidebar header: the inbox icon and, with
+    // something to catch up, its count. No pressed look: the host dismisses the popover on its
+    // own (a click elsewhere), and a plugin-side toggle can't see that, so it would stay lit.
+    function trigger(view, key, compact) {
+        const count = sections.needs.length;
+        const working = sections.working.length;
+        const title = I18n.T("pill.title", { count: count, working: working });
+        // The shortcut Rune actually has bound, so a remap shows correctly.
+        const keys = Commands.Keybind(ctx.id + ".toggle");
+        const help = keys ? title + "  " + keys : title;
+        const version = count + ":" + working + ":" + String(compact) + ":" + (keys || "") + ":" + Theme.Current().id + ":" + Theme.IsDark() + ":" + I18n.Locale().id;
+        return view.Memo("trigger-" + key, version, function () {
+            const kids = [ui.icon("inbox", { size: 16, color: "icon-base" })];
+            // A compact header has no room for the count: the tooltip still names it.
+            if (count > 0 && compact !== true) {
+                kids.push(ui.text(String(count), { size: 11, weight: "medium", lineHeight: 14, color: "text-base", tabular: true }));
+            }
+            // The memo keys its root, so the button's own key sits a level down.
+            return ui.row({}, [
+                ui.row({
+                    key: key,
+                    role: "button",
+                    h: 28,
+                    px: 6,
+                    gap: 4,
+                    align: "center",
+                    radius: 6,
+                    hover: "surface-hover",
+                    press: "surface-press",
+                    hoverTransition: "instant",
+                    label: title,
+                    help: help,
+                    onPress: view.Handler(function () {
+                        toggle(key);
+                    }),
+                }, kids),
+            ]);
+        });
+    }
+
+    ctx.AddSlot({
+        id: "header-trigger",
+        at: "session.header",
+        order: HEADER_ORDER,
+        render: function (view, props) {
+            if (!props.sessionId || !shows("header")) {
                 return null;
             }
-            return { label: "", title: I18n.T("inbox"), icon: "inbox" };
+            return trigger(view, HEADER_TRIGGER, props.compact === true);
         },
-        run: toggle,
     });
 
-    // The host reads the item's `show` again only on a refresh: when a dialog opens or closes,
-    // the button's render (which follows dialogs) asks for one.
+    ctx.AddSlot({
+        id: "sidebar-trigger",
+        at: "sidebar.header",
+        render: function (view, _props) {
+            if (!shows("sidebar")) {
+                return null;
+            }
+            return trigger(view, SIDEBAR_TRIGGER);
+        },
+    });
+
+    // -----------------------------------------------------------------------------------------
+    // The titlebar button, for Rune's default placement.
+
+    const item = ctx.AddTitlebarItem({
+        id: ITEM,
+        show: function () {
+            if (!shows("rune") || Dialog.AnyOpen()) {
+                return null;
+            }
+            changed.Version();
+            const count = sections.needs.length;
+            return {
+                label: count > 0 ? String(count) : "",
+                title: I18n.T("pill.title", { count: count, working: sections.working.length }),
+                icon: "inbox",
+            };
+        },
+        run: function () {
+            toggle();
+        },
+    });
+
+    // Refresh on dialog transitions even when nothing else changed in the plugin.
     let dialogShown = false;
 
-    // The button, over the titlebar item.
     ctx.AddSlot({
         id: "trigger",
         at: "window.overlay",
-        render(v, _props) {
+        render: function () {
             const dialog = Dialog.AnyOpen();
             if (dialog !== dialogShown) {
                 dialogShown = dialog;
-                task.defer(() => {
+                task.defer(function () {
                     item.Refresh();
                 });
             }
             if (dialog) {
                 return null;
             }
-            const narrow = Layout.Narrow();
-            const right = narrow ? END_NARROW : END;
-            if (buttonHidden.Get()) {
-                // No button, but the popover still needs its anchor for ⌘L: an unseen box where
-                // the button was, which presses pass through.
-                return ui.box({ pin: { top: TOP, right }, w: 36, h: 28 }, [ui.box({ key: TRIGGER, w: 36, h: 28 })]);
-            }
-            const isOpen = Popover.IsOpen(POPOVER);
-            const needs = sections.needs.length;
-            const working = sections.working.length;
-            const keys = Commands.Keybind(`${ctx.id}.toggle`);
-            const version = `${isOpen}:${needs}:${working}:${narrow}:${keys || ""}:${Theme.Current().id}:${Theme.IsDark()}:${I18n.Locale().id}`;
-            return v.Memo("trigger", version, () => {
-                const title = I18n.T("pill.title", { count: needs, working });
-                const buttonProps = {
-                    key: TRIGGER,
-                    role: "button",
-                    label: title,
-                    help: keys ? `${I18n.T("inbox")}  ${keys}` : I18n.T("inbox"),
-                    w: 36,
-                    h: 28,
-                    center: true,
-                    radius: 6,
-                    hover: "surface-hover",
-                    press: "surface-press",
-                    hoverTransition: "instant",
-                    onPress: v.Handler(toggle),
-                };
-                if (isOpen) {
-                    buttonProps.fill = "surface-press";
-                }
-                // An opaque backing in the titlebar's color (the window's deep background, which
-                // bg-weak names) hides the item's circle under the button, whose own hover wash
-                // is translucent.
-                return ui.box({ pin: { top: TOP, right }, w: 36, h: 28, fill: "bg-weak" }, [
-                    ui.row(buttonProps, [
-                        ui.icon("inbox", { size: 16, color: isOpen ? "icon-base" : "icon-weak" }),
-                        // Something to catch up on (blocked or unread): a dot on the icon's
-                        // corner, ringed in the titlebar's color so it reads apart from the tray.
-                        needs > 0
-                            ? ui.box({ key: "inbox-pill-dot", pin: { top: 3, right: 7 }, w: 9, h: 9, radius: 4.5, fill: "accent", border: "bg-weak", borderWidth: 1.5 })
-                            : null,
-                    ]),
-                ]);
-            });
+            // The shortcut needs an anchor even when its button is hidden, in a slot this layout
+            // lacks, or in a narrow window. This box has no action, fill or outline.
+            const pin = buttonPosition.Get() === "sidebar" ? { top: 36, left: 16 } : { top: 36, right: 16 };
+            return ui.box({ pin: pin, w: 1, h: 1 }, [
+                ui.box({ key: SHORTCUT_ANCHOR, w: 1, h: 1 }),
+            ]);
         },
     });
 
-    // Shown or hidden from the palette (or another window): the titlebar keeps or frees its room.
-    buttonHidden.Changed.Connect(() => {
+    // Shown or hidden, moved from the palette or Settings (or another window): the slots and the
+    // titlebar keep or free their room.
+    buttonHidden.Changed.Connect(function () {
         item.Refresh();
         changed.Fire();
     });
 
-    task.defer(() => {
+    buttonPosition.Changed.Connect(function () {
+        item.Refresh();
+        changed.Fire();
+    });
+
+    // Another window (or the setting just now) changed the span: Recent redraws.
+    recentDays.Changed.Connect(function () {
+        changed.Fire();
+    });
+
+    task.defer(function () {
         recompute(true);
         read();
     });

@@ -1,18 +1,14 @@
-// The popover, in the app's dropdown look (`menu-v2`, `opencode-ui/src/popover`): a raised surface
-// with 6 pt corners 2 pt around its rows, 4 pt row highlights, group titles as its list headers
-// (12 pt, faint) on 28 pt rows, labels 12 pt in. Its groups are Catch up, Working and Recent, each
-// row a session card that a click opens in its tab: the title, then the folder with the age (a dot
-// before it in Catch up, the spinner and how long it has run while it works), and for a blocked
-// session what it waits for. Under the list, a hairline and the filter; beside it, while the
-// pointer rests on a blocked card, a reply card that answers it.
-//
-// `env` (from init.js) carries what a draw needs: I18n, the sections, the time, the filter's
-// lowercased text and its editor, the hovered card's key, and the callbacks for opening a
-// session, hovering, replying and moving the keyboard.
+// The popover, in the app's dropdown look: a raised surface with 6 pt corners 2 pt around its
+// rows, 4 pt row highlights, group titles as its list headers (12 pt, faint) on 28 pt rows,
+// labels 12 pt in. Its groups are Catch up, Working and Recent, each row a session card that a
+// click opens in its tab: the title, then the folder with the age (a dot before it in Catch up,
+// the spinner and how long it has run while it works), and for a blocked session what it waits
+// for. Under the list, a hairline and the filter; beside it, while the pointer rests on a card, a
+// card with the session's context.
 
 const ui = require("@opencode/ui");
-const model = require("./model");
-const reply = require("./reply");
+const model = require("@self/model");
+const reply = require("@self/reply");
 
 // `menu-v2`'s measures, and what the hover card's placement adds up.
 const INSET = 2;
@@ -69,7 +65,7 @@ const LIT = Object.freeze({
     exit: "none",
 });
 
-// A session's row: a frame, so a blocked one takes ← into its reply card.
+// A session's row: a frame, so a blocked one takes ArrowLeft into its reply card.
 const CARD = Object.freeze({
     direction: "col",
     w: "full",
@@ -85,22 +81,19 @@ const CARD = Object.freeze({
 const LINE1 = Object.freeze({ w: "full", h: 16, gap: 8, align: "center" });
 const LINE2 = Object.freeze({ w: "full", h: 16, gap: 8, align: "center" });
 function textStyle(size, color, weight, opacity) {
-    const t = {
-        size,
+    return Object.freeze({
+        size: size,
         lineHeight: 16,
-        color,
+        color: color,
         weight: weight || "regular",
+        opacity: opacity,
         noWrap: true,
         truncate: true,
         grow: 1,
         shrink: true,
         minW: 0,
         dir: "auto",
-    };
-    if (opacity !== undefined) {
-        t.opacity = opacity;
-    }
-    return Object.freeze(t);
+    });
 }
 const TITLE = textStyle(13, "text-chrome", "medium");
 // The folder and the age, the group titles' size, as Rune's sidebar sets a session's folder
@@ -129,8 +122,8 @@ function now(props) {
     return Object.freeze(Object.assign({}, props, { enter: "none", exit: "none" }));
 }
 
-// A frame's props: its style with this draw's own.
-function withProps(style, props) {
+// A frame's props: its style with this draw's own (a frame takes one props table).
+function with_(style, props) {
     return Object.assign({}, style, props);
 }
 
@@ -142,7 +135,7 @@ const HOVER = now({
     key: "inbox-pill-hover",
     direction: "col",
     role: "group",
-    // Back to the row it answers: Escape, or → toward the list.
+    // Back to the row it answers: Escape, or ArrowRight toward the list.
     keys: ["Escape", "ArrowRight"],
     w: HOVER_W,
     maxH: LIST_MAX_H + FOOT_H,
@@ -157,7 +150,7 @@ const HEADING = now({ size: 13, weight: "medium", lineHeight: 18, color: "text-c
 const ACTIONS = now({ gap: 4, align: "center" });
 const SEGMENTS = now({ gap: 2, align: "center" });
 const SEGMENT = now({ w: 20, h: 20, radius: 4, center: true, role: "button", hover: "surface-hover", hoverTransition: "instant" });
-// The answers: one Tab stop, ↑ and ↓ between them, Space or Return to pick.
+// The answers: one Tab stop, ArrowUp and ArrowDown between them, Space or Return to pick.
 const OPTIONS = now({ key: "ans-options", direction: "col", w: "full", role: "list", focusGroup: true });
 const OPTION = now({ w: "full", minH: 32, pl: 12, pr: 10, py: 6, gap: 10, radius: 4, role: "button", hoverTransition: "instant" });
 const MARK_SLOT = now({ w: 16, h: 18, center: true });
@@ -177,15 +170,8 @@ const FOOTER = now({ w: "full", px: 10, pt: 8, pb: 8, gap: 6, align: "center", j
 // The most of a permission's arguments the card lists.
 const MAX_ARGS = 8;
 
-const M = {};
-
-M.key = function (e) {
-    return `${e.session.serverId}:${e.session.id}`;
-};
-
-// Characters, not UTF-16 units.
-function length(text) {
-    return Array.from(text).length;
+function key(e) {
+    return e.session.serverId + ":" + e.session.id;
 }
 
 // "now" under a minute, then minutes, hours and days, as the built-in Inbox writes ages.
@@ -217,15 +203,20 @@ function elapsed(I18n, ms) {
 function line(env, e) {
     const folder = model.folder(e.session.directory);
     if (e.status === "failed") {
-        return `${env.I18n.T("status.failed")} · ${folder}`;
+        return env.I18n.T("status.failed") + " · " + folder;
     }
     return folder;
+}
+
+function lengthOf(text) {
+    return Array.from(text).length;
 }
 
 function clip(text, max) {
     const flat = text.replace(/\s+/g, " ");
     const chars = Array.from(flat);
     if (chars.length > max) {
+        // As the original: the cut keeps `max` characters once the ellipsis is counted.
         return chars.slice(0, max - 1).join("") + "…";
     }
     return flat;
@@ -234,11 +225,11 @@ function clip(text, max) {
 // The callout's text and about how many lines it takes.
 function calloutText(e) {
     const blocked = e.blocked;
-    if (!blocked || !blocked.text) {
+    if (blocked == null || blocked.text === "") {
         return [null, 0];
     }
     const text = clip(blocked.text, CALLOUT_MAX);
-    return [text, length(text) > CALLOUT_CHARS ? 2 : 1];
+    return [text, lengthOf(text) > CALLOUT_CHARS ? 2 : 1];
 }
 
 function cardHeight(e) {
@@ -276,7 +267,7 @@ function rowLabel(env, e, title) {
 function card(v, env, e) {
     const s = e.session;
     const I18n = env.I18n;
-    const title = s.title ? s.title : I18n.T("untitled");
+    const title = s.title !== "" ? s.title : I18n.T("untitled");
     const head = [ui.text(title, TITLE)];
     const foot = [ui.text(line(env, e), LINE)];
     if (e.status === "working") {
@@ -303,56 +294,55 @@ function card(v, env, e) {
         }
         kids.push(ui.col(CALLOUT, body));
     }
-    const props = {
-        key: `row-${M.key(e)}`,
+    return ui.frame(with_(CARD, {
+        key: "row-" + key(e),
         label: rowLabel(env, e, title),
         press: "surface-press",
-        onPress: v.Handler(() => {
+        onPress: v.Handler(function () {
             env.open(e);
         }),
-        onHover: v.Handler((ev) => {
+        onHover: v.Handler(function (ev) {
             env.hover(e, ev.entered === true);
         }),
-    };
-    // ← on a blocked row: into its reply card, which sits on that side.
-    if (waits(e)) {
-        props.keys = ["ArrowLeft"];
-        props.onKey = v.Handler(() => {
-            env.enterCard(e);
-        });
-    }
-    return ui.frame(withProps(CARD, props), kids);
+        // ArrowLeft on a blocked row: into its reply card, which sits on that side.
+        keys: waits(e) ? ["ArrowLeft"] : undefined,
+        onKey: waits(e)
+            ? v.Handler(function () {
+                env.enterCard(e);
+            })
+            : undefined,
+    }), kids);
 }
 
-function lines(text, chars) {
-    return Math.max(1, Math.ceil(length(text) / chars));
+function linesOf(text, chars) {
+    return Math.max(1, Math.ceil(lengthOf(text) / chars));
 }
 
 // About how tall the reply card draws, so it can stay inside the popover's height.
 function hovercardHeight(env, e) {
     const b = e.blocked;
-    if (!b) {
+    if (b == null) {
         return 4 + 29 + 44;
     } else if (b.kind === "permission") {
-        let h = 4 + 11 + lines(b.text, 40) * 18 + 44;
+        let h = 4 + 11 + linesOf(b.text, 40) * 18 + 44;
         if (b.input.length > 0) {
             h += 14 + Math.min(b.input.length, MAX_ARGS) * 15;
         }
         return h;
     }
     const f = b.fields[env.tab(b) - 1];
-    if (!f) {
+    if (f == null) {
         return 80;
     }
-    let h = 4 + 11 + lines(f.description !== "" ? f.description : f.title, 34) * 18;
+    let h = 4 + 11 + linesOf(f.description !== "" ? f.description : f.title, 34) * 18;
     for (const o of reply.options(f, env.I18n)) {
-        h += 12 + lines(o.label, 34) * 18 + (o.description ? 1 + lines(o.description, 38) * 16 : 0);
+        h += 12 + linesOf(o.label, 34) * 18 + (o.description ? 1 + linesOf(o.description, 38) * 16 : 0);
     }
     return h + 37;
 }
 
-// An answer's mark (`question-option-check`): a circle for one answer, a square for several,
-// accent with a dot or a tick once picked.
+// An answer's mark: a circle for one answer, a square for several, accent with a dot or a tick
+// once picked.
 function mark(multi, on, busy) {
     if (busy) {
         return ui.box(MARK_SLOT, [ui.loader(now({ size: 12 }))]);
@@ -362,9 +352,9 @@ function mark(multi, on, busy) {
         const inner = multi
             ? ui.icon("check", now({ size: 14, color: "icon-on-accent" }))
             : ui.box(now({ w: 6, h: 6, radius: 3, fill: "icon-on-accent" }));
-        return ui.box(MARK_SLOT, [ui.box(now({ w: 16, h: 16, radius, center: true, fill: "accent" }), [inner])]);
+        return ui.box(MARK_SLOT, [ui.box(now({ w: 16, h: 16, radius: radius, center: true, fill: "accent" }), [inner])]);
     }
-    return ui.box(MARK_SLOT, [ui.box(now({ w: 16, h: 16, radius, fill: "surface-1", border: "border-strong" }))]);
+    return ui.box(MARK_SLOT, [ui.box(now({ w: 16, h: 16, radius: radius, fill: "surface-1", border: "border-strong" }))]);
 }
 
 function questionBody(v, env, b, kids, foot) {
@@ -374,7 +364,7 @@ function questionBody(v, env, b, kids, foot) {
     const busy = sending.kind === "sending" && sending.id === b.id;
     const tab = env.tab(b);
     const f = b.fields[tab - 1];
-    if (!f) {
+    if (f == null) {
         return;
     }
     const last = tab === b.fields.length;
@@ -384,21 +374,19 @@ function questionBody(v, env, b, kids, foot) {
     // The heading: the question, and the progress when there are several.
     const actions = [];
     if (b.fields.length > 1) {
-        const segments = b.fields.map((g, index) => {
-            const i = index + 1;
+        const segments = [];
+        for (let i = 0; i < b.fields.length; i++) {
+            const g = b.fields[i];
             const done = env.answered(b, g);
-            return ui.box(
-                SEGMENT,
-                {
-                    key: `ans-seg-${i}`,
-                    label: I18n.T(i === tab ? "answer.question.current" : "answer.question", { number: i, total: b.fields.length }),
-                    onPress: v.Handler(() => {
-                        env.setTab(b, i);
-                    }),
-                },
-                [ui.box(now({ w: 14, h: 2, fill: i === tab ? "icon-weak" : done ? "accent" : "surface-4" }))]
-            );
-        });
+            const num = i + 1;
+            segments.push(ui.box(SEGMENT, {
+                key: "ans-seg-" + num,
+                label: I18n.T(num === tab ? "answer.question.current" : "answer.question", { number: num, total: b.fields.length }),
+                onPress: v.Handler(function () {
+                    env.setTab(b, num);
+                }),
+            }, [ui.box(now({ w: 14, h: 2, fill: num === tab ? "icon-weak" : done ? "accent" : "surface-4" }))]));
+        }
         actions.push(ui.row(SEGMENTS, segments));
     }
     const heading = [ui.text(question, HEADING)];
@@ -408,118 +396,108 @@ function questionBody(v, env, b, kids, foot) {
     kids.push(ui.row(HEADER, heading));
 
     // The answers.
-    const options = reply.options(f, I18n).map((o) => {
+    const options = [];
+    for (const o of reply.options(f, I18n)) {
         const on = reply.picked(draft, f.key, o.value);
         const texts = [ui.text(o.label, LABEL)];
         if (o.description) {
             texts.push(ui.text(o.description, DESC));
         }
-        const props = {
-            key: `ans-${f.key}-${o.value}`,
+        options.push(ui.row(OPTION, {
+            key: "ans-" + f.key + "-" + o.value,
             // Assistive tech doesn't read a button's selected state, so the label says it.
             label: on ? I18n.T("answer.picked", { label: o.label }) : o.label,
-            // Buttons (Rune moves a radio group's pick with its focus, and a pick here goes on to
-            // the next question), picked by their fill and label: a selected-capable row draws no
-            // focus ring.
+            // Buttons (Rune moves a radio group's pick with its focus, and a pick here goes on to the
+            // next question), picked by their fill and label: a selected-capable row draws no focus
+            // ring.
             role: "button",
             disabled: busy,
             align: o.description ? "start" : "center",
+            fill: on ? "surface-3" : undefined,
             hoverGroup: true,
             press: "surface-press",
-            onPress: v.Handler(() => {
+            onPress: v.Handler(function () {
                 env.pick(b, f, o.value);
             }),
-        };
-        if (on) {
-            props.fill = "surface-3";
-        }
-        return ui.row(OPTION, props, [ui.box(LIT), mark(multi, on, busy && sending.choice === `${f.key}=${o.value}`), ui.col(OPTION_TEXTS, texts)]);
-    });
+        }, [ui.box(LIT), mark(multi, on, busy && sending.choice === f.key + "=" + o.value), ui.col(OPTION_TEXTS, texts)]));
+    }
     if (options.length > 0) {
         kids.push(ui.frame(OPTIONS, options));
     }
 
     // The bar: the typed answer and the next or send button. A single question answered with one
     // pick needs neither: the pick sends it.
-    const field = reply.typable(f) ? env.answers[env.typedIndex(b, f) - 1] : undefined;
+    let field = null;
+    if (reply.typable(f)) {
+        field = env.answers[env.typedIndex(b, f) - 1];
+    }
     // One answer to pick and no typing: the pick sends it (a lone question) or goes on.
-    if (!field && !multi && (reply.instant(b) || !last)) {
+    if (field == null && !multi && (reply.instant(b) || !last)) {
         return;
     }
     const bar = [];
     if (field) {
-        bar.push(
-            ui.row(now({ key: `ans-typed-row-${f.key}`, grow: 1, shrink: true, minW: 0, h: 28, align: "center" }), [
-                ui.field(
-                    now({
-                        key: `ans-typed-${f.key}`,
-                        // Escape: back to the row (the editor's `KeyPressed`).
-                        keys: ["Escape"],
-                        editor: field,
-                        variant: "bare",
-                        placeholder: I18n.T(f.kind === "number" ? "answer.number" : f.options.length > 0 ? "answer.custom" : "answer.text"),
-                        label: question,
-                        disabled: busy,
-                        grow: 1,
-                    })
-                ),
-            ])
-        );
+        bar.push(ui.row(now({
+            key: "ans-typed-row-" + f.key,
+            grow: 1,
+            shrink: true,
+            minW: 0,
+            h: 28,
+            align: "center",
+        }), [
+            ui.field(now({
+                key: "ans-typed-" + f.key,
+                // Escape: back to the row (the editor's KeyPressed).
+                keys: ["Escape"],
+                editor: field,
+                variant: "bare",
+                placeholder: I18n.T(f.kind === "number" ? "answer.number" : f.options.length > 0 ? "answer.custom" : "answer.text"),
+                label: question,
+                disabled: busy,
+                grow: 1,
+            })),
+        ]));
     }
-    const ready = !last || env.answer(b) !== null;
+    const ready = !last || env.answer(b) != null;
     const sendingNow = busy && sending.choice === "submit";
-    // The composer's advance button (`composer_advance_button`): 28 pt, the submit look on the
-    // last question and the neutral one before it, faded (not disabled, which drops its fill)
-    // while there's nothing to send. `ui.button` draws those looks, but sets an icon-only
-    // button's icon off centre (it keeps room for a label) and fades it in on its own;
-    // `ui.iconButton` draws no look at all. So it's a bare `ui.button` for the look and the press,
-    // with the arrow (or the spinner while it sends) drawn over its centre; presses pass through
-    // to the button.
+    // The composer's advance button: 28 pt, the submit look on the last question and the neutral
+    // one before it, faded (not disabled, which drops its fill) while there's nothing to send.
     const glyph = sendingNow
         ? ui.loader(now({ size: 14, pin: { top: 7, left: 7 } }))
-        : ui.icon(
-              last ? "arrow-up" : "arrow-right",
-              now({ size: 16, color: last ? "bg-base" : "text-base", pin: { top: 6, left: 6 } })
-          );
-    const advanceProps = {};
-    if (!(ready || sendingNow)) {
-        advanceProps.opacity = last ? 0.4 : 0.5;
-    }
-    bar.push(
-        ui.box(ADVANCE, advanceProps, [
-            ui.button(
-                now({
-                    key: "ans-submit",
-                    variant: last ? "submit" : "neutral",
-                    label: I18n.T(last ? "answer.send" : "answer.next"),
-                    help: I18n.T(last ? "answer.send" : "answer.next"),
-                    w: 28,
-                    h: 28,
-                    disabled: busy,
-                    onPress: v.Handler(() => {
-                        if (ready && !busy) {
-                            env.advance(b);
-                        }
-                    }),
-                })
-            ),
-            glyph,
-        ])
-    );
+        : ui.icon(last ? "arrow-up" : "arrow-right", now({
+            size: 16,
+            color: last ? "bg-base" : "text-base",
+            pin: { top: 6, left: 6 },
+        }));
+    bar.push(ui.box(ADVANCE, { opacity: ready || sendingNow ? undefined : last ? 0.4 : 0.5 }, [
+        ui.button(now({
+            key: "ans-submit",
+            variant: last ? "submit" : "neutral",
+            label: I18n.T(last ? "answer.send" : "answer.next"),
+            help: I18n.T(last ? "answer.send" : "answer.next"),
+            w: 28,
+            h: 28,
+            disabled: busy,
+            onPress: v.Handler(function () {
+                if (ready && !busy) {
+                    env.advance(b);
+                }
+            }),
+        })),
+        glyph,
+    ]));
     // A press anywhere on the bar but its button types into the field: its padding is part of it.
-    const barProps = {
+    foot.push(ui.row(BAR, {
+        justify: field ? undefined : "end",
+        onPress: field
+            ? v.Handler(function () {
+                env.focusAnswer(field);
+            })
+            : undefined,
         // Pressable, but no control of its own: not a Tab stop.
         role: "group",
         focusable: false,
-    };
-    if (field) {
-        barProps.onPress = v.Handler(() => {
-            env.focusAnswer(field);
-        });
-    } else {
-        barProps.justify = "end";
-    }
-    foot.push(ui.row(BAR, barProps, bar));
+    }, bar));
 }
 
 function permissionBody(v, env, b, kids, foot) {
@@ -528,42 +506,44 @@ function permissionBody(v, env, b, kids, foot) {
     const busy = sending.kind === "sending" && sending.id === b.id;
     kids.push(ui.text(b.text !== "" ? b.text : I18n.T("waiting.permission"), REQUEST));
     if (b.input.length > 0) {
-        const args = b.input.slice(0, MAX_ARGS).map((l) => ui.text(l, ARG));
+        const args = [];
+        for (let i = 0; i < b.input.length; i++) {
+            if (i >= MAX_ARGS) {
+                break;
+            }
+            args.push(ui.text(b.input[i], ARG));
+        }
         kids.push(ui.box(ARGS_ROW, [ui.col(ARGS, args)]));
     }
-    function answer(decision, label, variant) {
-        return ui.button(
-            now({
-                key: `perm-${decision}`,
-                text: I18n.T(label),
-                variant,
-                size: "small",
-                disabled: busy,
-                loading: busy && sending.choice === decision,
-                onPress: v.Handler(() => {
-                    env.decide(b, decision);
-                }),
-            })
-        );
+    function answerNode(decision, label, variant) {
+        return ui.button(now({
+            key: "perm-" + decision,
+            text: I18n.T(label),
+            variant: variant,
+            size: "small",
+            disabled: busy,
+            loading: busy && sending.choice === decision,
+            onPress: v.Handler(function () {
+                env.decide(b, decision);
+            }),
+        }));
     }
-    foot.push(
-        ui.row(FOOTER, [
-            answer("reject", "permission.deny", "ghost"),
-            answer("always", "permission.always", "neutral"),
-            answer("once", "permission.once", "primary"),
-        ])
-    );
+    foot.push(ui.row(FOOTER, [
+        answerNode("reject", "permission.deny", "ghost"),
+        answerNode("always", "permission.always", "neutral"),
+        answerNode("once", "permission.once", "primary"),
+    ]));
 }
 
 // The answer field of the question a blocked entry's card shows, when it takes typing.
 function typedField(env, e) {
     const b = e.blocked;
-    if (!b || b.kind !== "question") {
-        return undefined;
+    if (b == null || b.kind !== "question") {
+        return null;
     }
     const f = b.fields[env.tab(b) - 1];
-    if (!f || !reply.typable(f)) {
-        return undefined;
+    if (f == null || !reply.typable(f)) {
+        return null;
     }
     return env.answers[env.typedIndex(b, f) - 1];
 }
@@ -582,21 +562,17 @@ function hovercard(v, env, e) {
     } else {
         // What it waits for isn't known here (another server's session): answer it in its tab.
         kids.push(ui.text(I18n.T(e.status === "approval" ? "waiting.permission" : "waiting.answer"), REQUEST));
-        foot.push(
-            ui.row(FOOTER, [
-                ui.button(
-                    now({
-                        key: "ans-open",
-                        text: I18n.T("answer.open"),
-                        variant: "primary",
-                        size: "small",
-                        onPress: v.Handler(() => {
-                            env.open(e);
-                        }),
-                    })
-                ),
-            ])
-        );
+        foot.push(ui.row(FOOTER, [
+            ui.button(now({
+                key: "ans-open",
+                text: I18n.T("answer.open"),
+                variant: "primary",
+                size: "small",
+                onPress: v.Handler(function () {
+                    env.open(e);
+                }),
+            })),
+        ]));
     }
     const parts = [ui.col(BODY, kids)];
     if (foot.length > 0) {
@@ -609,19 +585,16 @@ function hovercard(v, env, e) {
             parts.push(node);
         }
     }
-    const title = e.session.title ? e.session.title : I18n.T("untitled");
-    return ui.frame(
-        withProps(HOVER, {
-            label: I18n.T("reply.label", { title }),
-            onKey: v.Handler(() => {
-                env.leaveCard(e);
-            }),
+    const title = e.session.title !== "" ? e.session.title : I18n.T("untitled");
+    return ui.frame(with_(HOVER, {
+        label: I18n.T("reply.label", { title: title }),
+        onKey: v.Handler(function () {
+            env.leaveCard(e);
         }),
-        parts
-    );
+    }), parts);
 }
 
-M.render = function (v, env) {
+function render(v, env) {
     const I18n = env.I18n;
     const sec = env.sections;
     const rows = [];
@@ -631,16 +604,21 @@ M.render = function (v, env) {
     let hoveredTop = 0;
 
     function group(id, title, entries) {
-        const shown = entries.filter((e) => model.matches(e, env.query));
+        const shown = [];
+        for (const e of entries) {
+            if (model.matches(e, env.query)) {
+                shown.push(e);
+            }
+        }
         if (shown.length === 0) {
             return;
         }
         const first = rows.length === 0;
         const after = ui.text(String(shown.length), GROUP_TEXT);
-        rows.push(ui.row(first ? GROUP : GROUP_NEXT, { key: `group-${id}` }, [ui.text(title, GROUP_TEXT), after]));
+        rows.push(ui.row(first ? GROUP : GROUP_NEXT, { key: "group-" + id }, [ui.text(title, GROUP_TEXT), after]));
         y += first ? GROUP_H : GROUP_H + GROUP_HEAD;
         for (const e of shown) {
-            if (env.hovered === M.key(e)) {
+            if (env.hovered === key(e)) {
                 hovered = e;
                 hoveredTop = y;
             }
@@ -656,13 +634,13 @@ M.render = function (v, env) {
         rows.push(ui.box(EMPTY, [ui.text(I18n.T(env.query !== "" ? "empty.filter" : "empty"), EMPTY_TEXT)]));
     }
 
-    // First in the tree, so Tab goes Filter → the list → the reply card, but drawn at the bottom.
+    // First in the tree, so Tab goes Filter, the list, the reply card, but drawn at the bottom.
     const search = ui.row(SEARCH, { pin: { left: 0, right: 0, bottom: 0 } }, [
         ui.icon("filter", { size: 16, color: "icon-weak" }),
         ui.field({
             key: "inbox-pill-filter",
             editor: env.filter,
-            // ↓ and ↑ to the first and last row (the editor's `KeyPressed`).
+            // ArrowDown and ArrowUp to the first and last row (the editor's KeyPressed).
             keys: ["ArrowDown", "ArrowUp"],
             placeholder: I18n.T("filter"),
             variant: "bare",
@@ -672,68 +650,60 @@ M.render = function (v, env) {
     ]);
     const list = ui.col(SURFACE, { role: "group", label: I18n.T("inbox") }, [
         search,
-        // One Tab stop: ↑ ↓ Home End and type-ahead move between rows, Return opens one, and ←
-        // on a blocked row goes into its reply card (the row's own key).
-        ui.frame(
-            withProps(LIST, {
-                onHover: v.Handler((ev) => {
-                    env.hoverList(ev.entered === true);
-                }),
+        // One Tab stop: arrows, Home and End and type-ahead move between rows, Return opens one,
+        // and ArrowLeft on a blocked row goes into its reply card (the row's own key).
+        ui.frame(with_(LIST, {
+            onHover: v.Handler(function (ev) {
+                env.hoverList(ev.entered === true);
             }),
-            rows
-        ),
+        }), rows),
         ui.divider(),
         // The filter's room, under the hairline.
         ui.box({ w: "full", h: SEARCH_H }),
     ]);
-    // The context card, pinned in the room kept beside the list: level with the card it tells
-    // about, kept inside the popover's height.
+    // The context card, pinned in the room kept beside the list: level with the card it tells about,
+    // kept inside the popover's height.
     const listH = Math.min(y + INSET, LIST_MAX_H) + FOOT_H;
     const h = hovered;
     const slot = [];
     if (h && waits(h)) {
         // Where it first showed, so rows moving under it don't move it while it's being answered.
-        const top = env.cardTop(M.key(h), Math.max(0, Math.min(hoveredTop, listH - hovercardHeight(env, h))));
-        slot.push(
-            ui.box(
-                now({
-                    key: `inbox-pill-hover-pin-${M.key(h)}`,
-                    pin: { top, right: 0 },
-                    onHover: v.Handler((ev) => {
-                        env.hoverCard(ev.entered === true);
-                    }),
-                    // A press on the card's heading or padding stays on the card (else it reaches
-                    // the room beside the list, whose press closes the popover), and the keyboard
-                    // goes back to the field that had it.
-                    onPress: v.Handler(() => {
-                        env.keepFocus(typedField(env, h));
-                    }),
-                    role: "group",
-                    focusable: false,
-                }),
-                [hovercard(v, env, h)]
-            )
-        );
-    }
-    const beside = ui.box(
-        {
-            key: "inbox-pill-hover-slot",
-            w: HOVER_W,
-            h: "full",
-            pin: { top: 0, left: 0 },
-            // A press beside the list closes the popover, but it's no Tab stop (Rune makes
-            // anything pressable a button, and a Tab stop, unless it's a group).
+        const top = env.cardTop(key(h), Math.max(0, Math.min(hoveredTop, listH - hovercardHeight(env, h))));
+        slot.push(ui.box(now({
+            key: "inbox-pill-hover-pin-" + key(h),
+            pin: { top: top, right: 0 },
+            onHover: v.Handler(function (ev) {
+                env.hoverCard(ev.entered === true);
+            }),
+            // A press on the card's heading or padding stays on the card (else it reaches the room
+            // beside the list, whose press closes the popover), and the keyboard goes back to the
+            // field that had it.
+            onPress: v.Handler(function () {
+                env.keepFocus(typedField(env, h));
+            }),
             role: "group",
             focusable: false,
-            onPress: v.Handler(() => {
-                env.dismiss();
-            }),
-        },
-        slot
-    );
-    // The card meets the list's edge with no gap and draws over it, as Rune's flyouts do: the
-    // list comes first, and the card's room, kept by the padding, is pinned after it.
+        }), [hovercard(v, env, h)]));
+    }
+    const beside = ui.box({
+        key: "inbox-pill-hover-slot",
+        w: HOVER_W,
+        h: "full",
+        pin: { top: 0, left: 0 },
+        // A press beside the list closes the popover, but it's no Tab stop (Rune makes anything
+        // pressable a button, and a Tab stop, unless it's a group).
+        role: "group",
+        focusable: false,
+        onPress: v.Handler(function () {
+            env.dismiss();
+        }),
+    }, slot);
+    // The card meets the list's edge with no gap and draws over it, as Rune's flyouts do: the list
+    // comes first, and the card's room, kept by the padding, is pinned after it.
     return ui.row({ key: "inbox-pill-root", pl: HOVER_W, align: "start" }, [list, beside]);
-};
+}
 
-module.exports = M;
+module.exports = {
+    key: key,
+    render: render,
+};
